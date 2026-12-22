@@ -1,80 +1,130 @@
-import json, os
+import os
+import json
 import ccxt
 import pandas as pd
 import requests
 
+# Telegram sozlamalari
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHAT_ID = os.getenv("CHAT_ID")
+
+# Demo kuzatuv sozlamalari
 SYMBOLS = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 TIMEFRAME = "15m"
-EXCHANGES = ["okx", "kraken", "kucoin"]
-EMA_FAST, EMA_SLOW, RSI_LEN = 50, 200, 14
-RSI_BUY_MAX, RSI_SELL_MIN = 45, 55
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHAT_ID = os.getenv("CHAT_ID", "")
-STATE = "last_sent.json"
+STATE_FILE = "last_sent.json"
+
+exchange = ccxt.binance({"enableRateLimit": True})
 
 
-def tg(text):
+def send_telegram(message):
+    if not BOT_TOKEN or not CHAT_ID:
+        print("BOT_TOKEN yoki CHAT_ID topilmadi")
+        return False
+
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    r = requests.post(url, data={"chat_id": CHAT_ID, "text": text}, timeout=15)
-    print("Telegram:", r.status_code, r.text[:200])
+    response = requests.post(
+        url,
+        data={"chat_id": CHAT_ID, "text": message},
+        timeout=20
+    )
+    response.raise_for_status()
+    return response.json().get("ok", False)
 
 
-def get_df(sym):
-    for name in EXCHANGES:
-        try:
-            ex = getattr(ccxt, name)()
-            o = ex.fetch_ohlcv(sym, TIMEFRAME, limit=300)
-            return pd.DataFrame(o, columns=["ts", "open", "high", "low", "close", "vol"])
-        except Exception as e:
-            print(name, sym, e)
-    return None
+def load_state():
+    try:
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 
-def rsi(s, n):
-    d = s.diff()
-    g = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    l = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + g / l.replace(0, 1e-12))
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
 
 
-def analyze(df):
-    df = df.copy()
-    df["ef"] = df["close"].ewm(span=EMA_FAST, adjust=False).mean()
-    df["es"] = df["close"].ewm(span=EMA_SLOW, adjust=False).mean()
-    df["rsi"] = rsi(df["close"], RSI_LEN)
-    c, p = df.iloc[-2], df.iloc[-3]
-    body = abs(c.close - c.open)
-    up = c.high - max(c.open, c.close)
-    lo = min(c.open, c.close) - c.low
-    bull = p.close < p.open and c.close > c.open and c.close >= p.open and c.open <= p.close
-    bear = p.close > p.open and c.close < c.open and c.close <= p.open and c.open >= p.close
-    ham = body > 0 and lo >= 2 * body and up <= body * 0.5
-    star = body > 0 and up >= 2 * body and lo <= body * 0.5
-    if (bull or ham) and c.ef > c.es and c.rsi <= RSI_BUY_MAX:
-        return "BUY", "Bullish Engulfing" if bull else "Hammer", c
-    if (bear or star) and c.ef < c.es and c.rsi >= RSI_SELL_MIN:
-        return "SELL", "Bearish Engulfing" if bear else "Shooting Star", c
-    return None
+def get_signal(symbol):
+    candles = exchange.fetch_ohlcv(
+        symbol, timeframe=TIMEFRAME, limit=220
+    )
+    df = pd.DataFrame(
+        candles,
+        columns=["time", "open", "high", "low", "close", "volume"]
+    )
+
+    # Faqat yopilgan shamdan foydalanamiz
+    df = df.iloc[:-1].copy()
+
+    df["ema50"] = df["close"].ewm(span=50).mean()
+    df["ema200"] = df["close"].ewm(span=200).mean()
+
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    last = df.iloc[-1]
+    entry = float(last["close"])
+
+    if pd.isna(last["rsi"]):
+        return None
+
+    side = None
+
+    if last["ema50"] > last["ema200"] and last["rsi"] > 50:
+        side = "BUY"
+    elif last["ema50"] < last["ema200"] and last["rsi"] < 50:
+        side = "SELL"
+
+    if side is None:
+        return None
+
+    if side == "BUY":
+        tp = entry * 1.02
+        sl = entry * 0.99
+        tp_percent = "+2%"
+        sl_percent = "-1%"
+    else:
+        tp = entry * 0.98
+        sl = entry * 1.01
+        tp_percent = "-2%"
+        sl_percent = "+1%"
+
+    message = (
+        f"{side} — {symbol}\n"
+        f"Entry: {entry:.4f}\n"
+        f"Take Profit: {tp:.4f} ({tp_percent})\n"
+        f"Stop Loss: {sl:.4f} ({sl_percent})"
+    )
+
+    candle_time = str(int(last["time"]))
+    return candle_time, message
 
 
 def main():
-    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        tg("Bot ishlayapti")
-    try:
-        state = json.load(open(STATE))
-    except Exception:
-        state = {}
-    for sym in SYMBOLS:
-        df = get_df(sym)
-        if df is None:
-            continue
-        res = analyze(df)
-        ts = int(df.iloc[-2]["ts"])
-        if res and state.get(sym) != ts:
-            side, pat, c = res
-            tg(f"{side} signal\n{sym} ({TIMEFRAME})\nShakl: {pat}\nNarx: {c.close:.4f}\nRSI: {c.rsi:.1f}")
-            state[sym] = ts
-    json.dump(state, open(STATE, "w"))
+    state = load_state()
+
+    for symbol in SYMBOLS:
+        try:
+            result = get_signal(symbol)
+
+            if result is None:
+                continue
+
+            candle_time, message = result
+
+            if state.get(symbol) == candle_time:
+                continue
+
+            if send_telegram(message):
+                state[symbol] = candle_time
+                save_state(state)
+
+        except Exception as error:
+            print(f"{symbol}: {error}")
 
 
-main()
+if __name__ == "__main__":
+    main()
